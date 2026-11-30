@@ -64,6 +64,14 @@ impl ManagerInterface {
     }
 
     /// Start casting to a device.
+    ///
+    /// The device is the target, not a label: the cast thread resolves
+    /// its control-port address (from the device record, or from the
+    /// Wi-Fi Direct group it joins) and connects out to it, and a device
+    /// that cannot be reached fails the session naming it. `StopCast`
+    /// cancelling the thread is the #19 work (PR #26): until that lands
+    /// the thread is passed no cancellation flag, so a stop removes the
+    /// record but cannot interrupt a cast already in flight.
     async fn start_cast(&self, device: String, profile: String) -> zbus::fdo::Result<String> {
         let session = self.0.new_session(&device);
         let manager = self.0.clone();
@@ -89,11 +97,15 @@ impl ManagerInterface {
                 }
             };
             manager.update_session(&session_id_in_thread, "connecting", None);
-            let options = crate::cast::Options::default();
+            let options = crate::cast::Options {
+                target: manager.resolve_target(&device),
+                target_device: Some(device),
+                ..crate::cast::Options::default()
+            };
             let mut log = |line: &str| {
                 eprintln!("[cast] {line}");
             };
-            match crate::cast::run(&manager, &profile, &options, &mut log) {
+            match crate::cast::run(&manager, &profile, &options, &mut log, None) {
                 Ok(()) => manager.update_session(&session_id_in_thread, "stopped", None),
                 Err(e) => {
                     manager.update_session(&session_id_in_thread, "failed", Some(e.to_string()))
@@ -294,6 +306,123 @@ mod tests {
         let args = received.args().unwrap();
         assert_eq!(args.session, session.id);
         assert_eq!(args.state, "playing");
+    }
+
+    #[tokio::test]
+    async fn start_cast_to_an_unknown_device_fails_naming_it() {
+        // The test needs a session bus; `dbus-run-session` provides one.
+        let Ok(connection) = zbus::Connection::session().await else {
+            eprintln!("no session bus: skipping");
+            return;
+        };
+        let manager = std::sync::Arc::new(crate::core::Manager::new("wlan0"));
+        // No `set_bus` here: on this base `emit_signal` calls
+        // `tokio::spawn`, which panics in the cast thread — the defect
+        // PR #26 fixes by capturing the runtime handle. The tests
+        // therefore poll `ListSessions` instead of waiting on signals.
+        connection
+            .object_server()
+            .at(OBJECT_PATH, ManagerInterface(manager))
+            .await
+            .unwrap();
+        let name = unique_name("startcast-unknown");
+        connection.request_name(name.as_str()).await.unwrap();
+
+        let proxy = ManagerApiProxy::builder(&connection)
+            .destination(name.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // The old shape would have bound the control port and waited for
+        // whichever sink connected first; the session must fail, naming
+        // the device it was asked for.
+        let session = proxy
+            .start_cast("aa:bb:cc:dd:ee:ff".to_string(), String::new())
+            .await
+            .unwrap();
+        let failed = wait_for_session_state(&proxy, &session, "failed").await;
+        assert!(
+            failed
+                .as_ref()
+                .and_then(|session| session.detail.as_ref())
+                .is_some_and(|detail| detail.contains("aa:bb:cc:dd:ee:ff")),
+            "the session did not fail naming the device: {failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_cast_to_a_known_device_connects_to_its_address() {
+        // The test needs a session bus; `dbus-run-session` provides one.
+        let Ok(connection) = zbus::Connection::session().await else {
+            eprintln!("no session bus: skipping");
+            return;
+        };
+        let manager = std::sync::Arc::new(crate::core::Manager::new("wlan0"));
+        connection
+            .object_server()
+            .at(OBJECT_PATH, ManagerInterface(manager.clone()))
+            .await
+            .unwrap();
+        let name = unique_name("startcast-known");
+        connection.request_name(name.as_str()).await.unwrap();
+
+        let proxy = ManagerApiProxy::builder(&connection)
+            .destination(name.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // A device whose address is known, on a loopback port nothing
+        // listens on: the cast must try that address and fail naming it,
+        // not wait for any sink to appear.
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        manager.replace_devices(vec![crate::core::Device {
+            id: "aa:bb:cc:dd:ee:01".into(),
+            name: Some("Test Sink".into()),
+            kind: "miracast-sink".into(),
+            address: Some("127.0.0.1".into()),
+            wfd: Some(serde_json::json!({ "control_port": port })),
+        }]);
+
+        let session = proxy
+            .start_cast("aa:bb:cc:dd:ee:01".to_string(), String::new())
+            .await
+            .unwrap();
+        let failed = wait_for_session_state(&proxy, &session, "failed").await;
+        let detail = failed
+            .as_ref()
+            .and_then(|session| session.detail.clone())
+            .unwrap_or_default();
+        assert!(detail.contains("aa:bb:cc:dd:ee:01"), "{detail}");
+        assert!(detail.contains(&format!("127.0.0.1:{port}")), "{detail}");
+    }
+
+    /// Poll `ListSessions` until a session reaches a state, or give up.
+    async fn wait_for_session_state(
+        proxy: &ManagerApiProxy<'_>,
+        id: &str,
+        state: &str,
+    ) -> Option<aethercast_api::Session> {
+        for _ in 0..50 {
+            if let Ok(json) = proxy.list_sessions().await {
+                if let Ok(sessions) = serde_json::from_str::<Vec<aethercast_api::Session>>(&json) {
+                    if let Some(session) = sessions.into_iter().find(|s| s.id == id) {
+                        if session.state == state {
+                            return Some(session);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        None
     }
 
     #[tokio::test]

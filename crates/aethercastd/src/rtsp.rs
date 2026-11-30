@@ -1,11 +1,29 @@
 //! The WFD RTSP handshake.
 //!
-//! After the P2P group is up, the **sink opens a TCP connection to the
-//! source's control port** (7236 by default) and the source is the RTSP
-//! *server* [1 §4.5.4]. WFD's method set is a profile of RFC 2326:
+//! After the P2P group is up, the two sides have to find each other on the
+//! control port (7236 by default), and there are two ways to do that:
+//!
+//! * **Source-initiated (primary).** The source connects out to the sink's
+//!   control port at the sink's group address and runs M1–M7 against that
+//!   sink. This is what GNOME Network Displays does, and it is the only
+//!   shape in which `StartCast(device)` can mean the device it was given:
+//!   the source chooses the peer, so a second sink cannot steal the
+//!   session by connecting first.
+//! * **Reverse-connect (fallback).** The sink opens a TCP connection to
+//!   the source's control port and the source is the RTSP *server*
+//!   [1 §4.5.4]. This is the shape the WFD specification describes, and
+//!   the shape the reference sink in `spike/18-reference-sink.py` plays —
+//!   which is why it is kept: `rtsp serve` and a `cast` with no target
+//!   still wait for a sink, and the handshake itself is identical either
+//!   way. A session started this way is for *whichever* sink connected,
+//!   and the log says so.
+//!
+//! Either way, once a TCP connection exists the message flow is the same.
+//! WFD's method set is a profile of RFC 2326:
 //!
 //! ```text
-//! sink -> source : TCP connect
+//! sink -> source : TCP connect          (reverse-connect only)
+//! source -> sink : TCP connect          (source-initiated only)
 //! source -> sink : M1  OPTIONS, Require: org.wfa.wfd1.0
 //! sink -> source : 200 OK
 //! sink -> source : M2  OPTIONS
@@ -28,7 +46,8 @@
 //! `timeout - 5 s`.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The WFD protocol identifier used in the `Require` and `Public` headers.
@@ -290,13 +309,79 @@ impl Server {
         self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
     }
 
+    /// Connect out to one sink's control port and run the WFD handshake
+    /// against it — the source-initiated path.
+    ///
+    /// This is the primary path for a cast to a chosen device: the caller
+    /// has already resolved that device's address (its group address, or
+    /// an explicit `--sink`), so the handshake is with that sink and no
+    /// other. A connection failure is an error, not a wait: the caller
+    /// turns it into "could not reach device X at <address>".
+    ///
+    /// Returns `Ok(None)` when `cancel` is set before the connection is
+    /// made, so a `StopCast` that lands while connecting ends the run the
+    /// same way a stop while waiting for a sink does. The connect itself
+    /// runs on a thread, because `TcpStream::connect_timeout` cannot be
+    /// interrupted: the caller polls the flag every 200 ms while the
+    /// thread connects, and the thread is bounded by `timeout`.
+    pub fn connect_to(
+        target: SocketAddr,
+        log: &mut dyn FnMut(&str),
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> std::io::Result<Option<Session>> {
+        if cancel
+            .map(|flag| flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            log("the cast was stopped before connecting to the sink");
+            return Ok(None);
+        }
+        log(&format!("connecting to the sink at {target}"));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(TcpStream::connect_timeout(&target, timeout));
+        });
+        let stream = loop {
+            match receiver.recv_timeout(Duration::from_millis(200)) {
+                Ok(stream) => break stream?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel
+                        .map(|flag| flag.load(Ordering::SeqCst))
+                        .unwrap_or(false)
+                    {
+                        log("the cast was stopped while connecting to the sink");
+                        return Ok(None);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(std::io::Error::other(
+                        "the connection thread ended without a result",
+                    ));
+                }
+            }
+        };
+        Self::handshake(stream, target, log).map(Some)
+    }
+
     /// Accept one sink and run the WFD handshake against it.
     ///
     /// Returns the session: how far the handshake got, what the sink can
     /// accept, and the RTP port it wants our media on.
     pub fn handle_once(&self, log: &mut dyn FnMut(&str)) -> std::io::Result<Session> {
-        let (mut stream, peer) = self.listener.accept()?;
+        let (stream, peer) = self.listener.accept()?;
         log(&format!("sink connected from {}", peer));
+        Self::handshake(stream, peer, log)
+    }
+
+    /// Run the WFD handshake (M1–M7) over a connection to a sink, however
+    /// that connection was made: accepted from a sink, or connected out
+    /// to one. The message flow is the same either way.
+    fn handshake(
+        mut stream: TcpStream,
+        peer: SocketAddr,
+        log: &mut dyn FnMut(&str),
+    ) -> std::io::Result<Session> {
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
@@ -316,12 +401,12 @@ impl Server {
                 Ok(request) => request,
                 Err(e) => {
                     log(&format!("unparsable request: {e}"));
-                    return Ok(self.session(peer, Stage::Connected, None));
+                    return Ok(Self::session(peer, Stage::Connected, None));
                 }
             },
             Err(e) => {
                 log(&format!("no M2 from the sink: {e}"));
-                return Ok(self.session(peer, Stage::Connected, None));
+                return Ok(Self::session(peer, Stage::Connected, None));
             }
         };
         log(&format!("<- M2 {} {}", request.method, request.uri));
@@ -344,7 +429,7 @@ impl Server {
             Ok(reply) => reply,
             Err(e) => {
                 log(&format!("no M3 from the sink: {e}"));
-                return Ok(self.session(peer, Stage::M1M2, None));
+                return Ok(Self::session(peer, Stage::M1M2, None));
             }
         };
         log(&format!("<- {}", reply.lines().next().unwrap_or_default()));
@@ -370,7 +455,7 @@ impl Server {
         let accepted = reply.starts_with("RTSP/1.0 200");
         if !accepted {
             log("the sink refused our format selection");
-            return Ok(self.session(peer, Stage::M3, Some(capabilities)));
+            return Ok(Self::session(peer, Stage::M3, Some(capabilities)));
         }
 
         // M5: trigger the sink's SETUP.
@@ -389,12 +474,12 @@ impl Server {
                 Ok(request) => request,
                 Err(e) => {
                     log(&format!("unparsable SETUP: {e}"));
-                    return Ok(self.session(peer, Stage::M4, Some(capabilities)));
+                    return Ok(Self::session(peer, Stage::M4, Some(capabilities)));
                 }
             },
             Err(e) => {
                 log(&format!("no SETUP from the sink: {e}"));
-                return Ok(self.session(peer, Stage::M4, Some(capabilities)));
+                return Ok(Self::session(peer, Stage::M4, Some(capabilities)));
             }
         };
         log(&format!(
@@ -417,12 +502,12 @@ impl Server {
                 Ok(request) => request,
                 Err(e) => {
                     log(&format!("unparsable PLAY: {e}"));
-                    return Ok(self.session(peer, Stage::M6, Some(capabilities)));
+                    return Ok(Self::session(peer, Stage::M6, Some(capabilities)));
                 }
             },
             Err(e) => {
                 log(&format!("no PLAY from the sink: {e}"));
-                return Ok(self.session(peer, Stage::M6, Some(capabilities)));
+                return Ok(Self::session(peer, Stage::M6, Some(capabilities)));
             }
         };
         log(&format!("<- M7 {}", request.method));
@@ -432,12 +517,11 @@ impl Server {
         write_line(&mut stream, &response.to_wire())?;
         log("-> M7 100 Continue");
 
-        Ok(self.session(peer, Stage::Playing, Some(capabilities)))
+        Ok(Self::session(peer, Stage::Playing, Some(capabilities)))
     }
 
     /// Build a session description from a handshake outcome.
     fn session(
-        &self,
         peer: std::net::SocketAddr,
         stage: Stage,
         capabilities: Option<SinkCapabilities>,
@@ -564,5 +648,209 @@ mod tests {
         assert!(wire.starts_with("RTSP/1.0 200 OK\r\n"));
         assert!(wire.contains("CSeq: 2\r\n"));
         assert!(wire.contains("Public: org.wfa.wfd1.0\r\n"));
+    }
+
+    /// A fake sink, in Rust: the sink side of the handshake from
+    /// `spike/18-reference-sink.py`, listening on loopback. It answers M1,
+    /// asks M2, answers M3 with its capabilities, accepts M4 and M5, sends
+    /// M6 and M7 — and records whether anything ever connected to it, so
+    /// a test can prove the source talked to *this* sink and no other.
+    struct FakeSink {
+        address: SocketAddr,
+        contacted: std::sync::Arc<AtomicBool>,
+        stop: std::sync::Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeSink {
+        fn spawn(rtp_port: u16) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let contacted = std::sync::Arc::new(AtomicBool::new(false));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let contacted_in_thread = contacted.clone();
+            let stop_in_thread = stop.clone();
+            let thread = std::thread::spawn(move || {
+                // One connection, then stop: a sink serves one session.
+                while !stop_in_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            contacted_in_thread.store(true, Ordering::SeqCst);
+                            Self::serve(&mut stream, rtp_port);
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+            Self {
+                address,
+                contacted,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        /// The sink side of M1–M7, mirroring the reference sink.
+        fn serve(stream: &mut TcpStream, rtp_port: u16) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            // M1: the source asks whether we speak WFD.
+            if read_message(stream).is_err() {
+                return;
+            }
+            let _ = write_line(
+                stream,
+                "RTSP/1.0 200 OK\r\nCSeq: 1\r\nServer: FakeSink/1.0\r\nPublic: org.wfa.wfd1.0\r\n\r\n",
+            );
+            // M2: we ask the same question in return.
+            let _ = write_line(
+                stream,
+                "OPTIONS rtsp://127.0.0.1/wfd RTSP/1.0\r\nCSeq: 2\r\nRequire: org.wfa.wfd1.0\r\n\r\n",
+            );
+            if read_message(stream).is_err() {
+                return;
+            }
+            // M3: the source asks what we can accept.
+            if read_message(stream).is_err() {
+                return;
+            }
+            let capabilities = format!(
+                "wfd_client_rtp_ports=RTP/AVP/UDP;unicast;rtp-port0={rtp_port};rtp-port1=0\r\n\
+                 wfd_video_formats=32,640x480p30-1\r\n\
+                 wfd_audio_codecs=LPCM/44100/2\r\n"
+            );
+            let _ = write_line(
+                stream,
+                &format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: 3\r\nContent-Type: application/wfd\r\nContent-Length: {}\r\n\r\n{}",
+                    capabilities.len(),
+                    capabilities
+                ),
+            );
+            // M4: the source chooses a format.
+            if read_message(stream).is_err() {
+                return;
+            }
+            let _ = write_line(stream, "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n");
+            // M5: the source triggers the setup.
+            if read_message(stream).is_err() {
+                return;
+            }
+            let _ = write_line(stream, "RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n");
+            // M6: we set the transport up.
+            let _ = write_line(
+                stream,
+                &format!(
+                    "SETUP rtsp://127.0.0.1/wfd RTSP/1.0\r\nCSeq: 6\r\nTransport: RTP/AVP/UDP;unicast;client-port={rtp_port}-{}\r\n\r\n",
+                    rtp_port + 1
+                ),
+            );
+            let reply = match read_message(stream) {
+                Ok(reply) => reply,
+                Err(_) => return,
+            };
+            let session = reply
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    if key.trim().eq_ignore_ascii_case("Session") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            // M7: we start playing.
+            let _ = write_line(
+                stream,
+                &format!(
+                    "PLAY rtsp://127.0.0.1/wfd RTSP/1.0\r\nCSeq: 7\r\nSession: {session}\r\n\r\n"
+                ),
+            );
+            let _ = read_message(stream);
+        }
+    }
+
+    impl Drop for FakeSink {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// A loopback port nothing is listening on.
+    fn unused_port() -> u16 {
+        TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn connect_to_handshakes_with_the_target_sink() {
+        let sink = FakeSink::spawn(50000);
+        let mut log = |_: &str| {};
+        let session = Server::connect_to(sink.address, &mut log, Duration::from_secs(5), None)
+            .unwrap()
+            .expect("the handshake should have run");
+        assert_eq!(session.stage, Stage::Playing);
+        assert_eq!(session.peer, sink.address);
+        assert_eq!(session.rtp_port, Some(50000));
+        assert!(session.capabilities.unwrap().is_primary_sink());
+        assert!(sink.contacted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn connect_to_does_not_use_a_different_sink() {
+        let target = FakeSink::spawn(50000);
+        let other = FakeSink::spawn(50002);
+        let mut log = |_: &str| {};
+        let session = Server::connect_to(target.address, &mut log, Duration::from_secs(5), None)
+            .unwrap()
+            .expect("the handshake should have run");
+        assert_eq!(session.peer, target.address);
+        assert!(target.contacted.load(Ordering::SeqCst));
+        // The other sink was never even connected to: with the old
+        // wait-for-any-sink shape, whichever sink connected first won.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !other.contacted.load(Ordering::SeqCst),
+            "the source connected to the wrong sink"
+        );
+    }
+
+    #[test]
+    fn connect_to_an_unreachable_sink_fails() {
+        let address = SocketAddr::from(([127, 0, 0, 1], unused_port()));
+        let mut log = |_: &str| {};
+        let outcome = Server::connect_to(address, &mut log, Duration::from_secs(5), None);
+        assert!(outcome.is_err(), "connecting to nothing should fail");
+    }
+
+    #[test]
+    fn connect_to_returns_none_when_cancelled_before_connecting() {
+        let sink = FakeSink::spawn(50000);
+        let cancel = AtomicBool::new(true);
+        let mut log = |_: &str| {};
+        let outcome = Server::connect_to(
+            sink.address,
+            &mut log,
+            Duration::from_secs(5),
+            Some(&cancel),
+        )
+        .unwrap();
+        assert!(outcome.is_none(), "a stopped cast connects to nobody");
+        assert!(
+            !sink.contacted.load(Ordering::SeqCst),
+            "the cancelled connect still reached the sink"
+        );
     }
 }

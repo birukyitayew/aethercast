@@ -4,6 +4,161 @@ A running record of decisions, experiments, dead ends, and lessons. Newest entri
 
 ---
 
+## 2026-11-30 — Name-clearance sweep, second run (#7)
+
+**Context.** ADR-0004's pre-release gate requires a clearance pass
+before the first Flathub submission, domain registration, or public
+announcement. The first sweep (2026-10-20) covered GitHub, npm, and
+PyPI only. This one re-runs it across GitHub, GitLab, npm, PyPI,
+crates.io, Flathub, Docker Hub, domains, handles, app stores, and a
+public web search for registered trademarks (USPTO, EUIPO, UK IPO).
+Full record: `docs/name-clearance-2026-11-30.md`.
+
+**Verdict: no live trademark in the casting/display category, no
+rename trigger fires, the name stays `AetherCast`.** Two findings are
+new since October and are recorded rather than hidden:
+
+- A live commercial product called `aetherCAST` sells podcast
+  publishing at <https://aethercast.studio/> (early access, $29/$99
+  per month; page fetched 2026-11-30). Different category from
+  display casting, no registered trademark surfaced — so it does not
+  meet the ADR-0004 trigger — but it is a live commercial use of the
+  identical name in an adjacent streaming/publishing category, and a
+  lawyer should assess likelihood of confusion before any commercial
+  use of our name.
+- A small public repo, `wencilyngarnica/mirror-screen`, names an
+  "Offline Screen Mirroring Application" `aethercast` in its
+  `package.json` — same category, but a one-day stub (created and last
+  updated 2026-06-10, 0 stars, `private: true`, unpublished, no
+  trademark). The closest same-category live use after dormant
+  ubports; a common-law item for the lawyer, not a trigger.
+
+**The rest of the sweep.** GitHub code search returns 44 repos
+matching `aethercast`; all 44 were reviewed. Besides the above: the
+dormant prior art (`ubports/aethercast`, archived 2022-11-24, migrated
+to GitLab; `fredldotme/aethercast`, a stale 2022 copy of its README),
+~15 weather apps using the name as a forecast pun, podcast/audio
+projects, time-series forecasting, gesture sandboxes, and stubs.
+No `aethercast` package on npm, PyPI, or crates.io; no Flathub app or
+Docker Hub image; no `AetherCast` app on Google Play or the App Store
+(web-search evidence). No exact `aethercast` GitHub user exists.
+`aethercast.com` appeared on a 1 December 2022 .COM drop list; its
+current status was not verified from a registrar, and the domain stays
+pending. The GitLab page for the migrated ubports project could not be
+fetched from this machine (gitlab.com blocked by the fetch policy) —
+re-check before the first release.
+
+**What this is not.** This is a registry-and-web sweep by a
+non-lawyer, without signing in to any register and without paying for
+a search. It is **not** a full legal trademark clearance and must not
+be cited as one. Still owed to a lawyer / full search: direct queries
+of USPTO Trademark Search, EUIPO eSearch plus / TMview, UK IPO, and
+WIPO (exact, fuzzy, and phonetic, Classes 9 and 42), a common-law use
+check, close-variant screening, a registrar check for
+`aethercast.com` / `.org` / `.io` / `.app`, and a watch for new
+filings. Those items are listed in the clearance note.
+
+**What changed.** New `docs/name-clearance-2026-11-30.md`; a
+"Second sweep, 2026-11-30" section and a pointer to the note in
+`docs/adr/0004-name-aethercast.md`; this entry. No code touched, no
+rename, no release, no domain registered.
+
+**Verification.** Docs only, so no cargo gate beyond `cargo fmt
+--check`, which is clean (exit 0, no output). No hardware involved; this machine has
+no Wi-Fi adapter and no physical Miracast sink, and no hardware claim
+is made.
+
+## 2026-11-30 — StartCast now targets the device it is given (#18)
+
+**Context.** `StartCast(device)` recorded the device id in the new
+`Session` and then called `cast::run` with `Options::default()`, which
+bound the control port and waited for *any* sink to connect. The
+client's Cast button therefore started a session rather than targeting
+the sink the user picked: whichever sink connected first got the
+session. Filed as #18.
+
+**What changed.**
+
+- The handshake in `rtsp.rs` is now shared by both directions: the
+  M1–M7 body moved out of `handle_once` into `Server::handshake`, and
+  `Server::connect_to` connects out to one sink's control port and runs
+  it against that sink. Source-initiated is the primary path; the
+  reverse-connect shape (`rtsp serve`, and a `cast` with no target) is
+  kept as a fallback, and the log says which shape a session used. The
+  design choice is recorded in ADR-0005.
+- `cast::run` takes `target` (an explicit control-port address) and
+  `target_device` (a device id) in `Options`, and the same
+  `Option<&AtomicBool>` cancellation flag #19 introduces, so a stop
+  that lands while connecting — or while waiting for the sink's group
+  address — ends the run instead of starting a stream nobody asked
+  for. With a target, the source connects to it; a connection failure
+  is an error that names the device and the address
+  (`could not connect to device Living Room TV at 192.168.49.5:7236: …`).
+  With a device but no known address and no group, the cast fails fast
+  naming the device instead of waiting for any sink. With neither, it
+  waits as before.
+- A device's address is resolved in `core.rs` (`Manager::device`,
+  `Manager::resolve_target`): an id that parses as an IP or
+  `IP:port`, otherwise the device record's address with the control
+  port it advertised (7236 by default). Discovery only ever reports
+  hardware addresses, so a device with no recorded IP is resolved
+  through the group: once the sink joins, its hardware address appears
+  in the neighbour table on the group interface, and
+  `Radio::peer_group_address` reads `/proc/net/arp` for it
+  (`radio.rs`: `parse_arp_table`, matched on interface *and* hardware
+  address, so a stale entry from another interface can never hand the
+  cast to the wrong device). The wait for it is bounded by
+  `options.wait` and cancellable.
+- `StartCast` (dbus.rs) now passes the device as the target, resolving
+  a known address up front; the client needed no change — it already
+  passes the device id. The CLI gains `cast --sink <host:port>` and
+  `cast --device <id>`, and `rtsp connect --sink <host:port>` for the
+  handshake alone.
+- `StopCast` stopping the cast is the #19 work (PR #26), which this PR
+  is stacked behind in design but not in code: this branch passes
+  `None` for the cancellation flag from the D-Bus thread and the CLI,
+  and the PR notes the dependency. The D-Bus tests poll
+  `ListSessions` rather than waiting on signals, because on this base
+  `emit_signal` still calls `tokio::spawn` outside a runtime — the
+  defect #26 fixes.
+
+**Verification on this VM (no Wi-Fi adapter, no sink).**
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`:
+  clean.
+- `cargo test --workspace` under `dbus-run-session` and `xvfb-run -a`:
+  77 passed (api 2, client 2, daemon 73; daemon was 58). Fifteen new
+  tests, all hardware-free: a Rust fake sink in `rtsp.rs` proves
+  `connect_to` handshakes to `Playing` with the target sink, does not
+  touch a second sink, fails on an unreachable sink, and connects to
+  nobody when cancelled; `cast::run` fails naming an unreachable
+  target and an unknown device (fast, not after a 60 s wait), and a
+  cancelled connect ends cleanly; `resolve_target` and the ARP-table
+  parser are unit-tested; two D-Bus tests prove `StartCast` fails
+  naming an unknown device and connects to a known device's loopback
+  address.
+- Live CLI checks against a listening fake sink in `/tmp`: `rtsp
+  connect --sink 127.0.0.1:17336` walks M1–M7 to `Playing`; `cast
+  --sink 127.0.0.1:17337 --seconds 3 --test-pattern` handshakes and
+  reports `streaming to 127.0.0.1:50000 for 3s`, exit 0; an unreachable
+  sink fails with `could not connect to device 127.0.0.1:19999 at
+  127.0.0.1:19999: Connection refused`; an unknown device fails naming
+  it. The reverse path still works: `rtsp serve` with the mock sink
+  reaches `Playing`.
+
+**Still open.** A real sink is needed to confirm the group-address
+resolution: that a TV joining the group appears in the neighbour table
+under the hardware address discovery reported, and that the source
+then connects to it. `StartCast` does not yet form a group or invite
+the sink itself — on hardware the group has to exist first (CLI:
+`cast --group --device <id>`), and inviting the peer
+(`P2P_CONNECT`) from `StartCast` is the follow-up. Spike 19's RTP
+delivery is still unproven on this VM (UDP sockets are forbidden
+here), so the targeted cast's media arrival is part of the hardware
+check, not of this diff.
+
+---
+
 ## 2026-10-22 — Discovery was deaf: four bugs on the control interface
 
 **Context.** Checklist item 3 (discovery) reported no peers while the TV was in
