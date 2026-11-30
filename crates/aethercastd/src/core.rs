@@ -234,6 +234,53 @@ impl Manager {
         self.devices.lock().unwrap().clone()
     }
 
+    /// One known device, by its id.
+    pub fn device(&self, id: &str) -> Option<Device> {
+        self.devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+    }
+
+    /// The control-port address of a device, if one is already known.
+    ///
+    /// A device id is usually a hardware address, which is not an
+    /// address a socket can connect to — so the id itself is only an
+    /// address when it parses as one (an IP, or `IP:port`, which is how
+    /// a sink on the loopback interface or on the LAN is named for a
+    /// test). Otherwise the device's recorded address is tried, with the
+    /// control port it advertised in its WFD information, or 7236 when
+    /// it advertised none. A device with neither gives `None`: its group
+    /// address is only known once it has joined a group, which is what
+    /// the cast resolves separately.
+    pub fn resolve_target(&self, device_id: &str) -> Option<std::net::SocketAddr> {
+        if let Ok(address) = device_id.parse::<std::net::SocketAddr>() {
+            return Some(address);
+        }
+        if let Ok(ip) = device_id.parse::<std::net::IpAddr>() {
+            return Some(std::net::SocketAddr::new(
+                ip,
+                crate::rtsp::DEFAULT_CONTROL_PORT,
+            ));
+        }
+        let device = self.device(device_id)?;
+        let address = device.address.as_deref()?;
+        if let Ok(socket) = address.parse::<std::net::SocketAddr>() {
+            return Some(socket);
+        }
+        let ip: std::net::IpAddr = address.parse().ok()?;
+        let port = device
+            .wfd
+            .as_ref()
+            .and_then(|wfd| wfd.get("control_port"))
+            .and_then(|port| port.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(crate::rtsp::DEFAULT_CONTROL_PORT);
+        Some(std::net::SocketAddr::new(ip, port))
+    }
+
     /// The sessions we know about.
     pub fn sessions(&self) -> Vec<Session> {
         self.sessions.lock().unwrap().clone()
@@ -331,3 +378,69 @@ impl Manager {
 
 /// A manager shared between the front ends.
 pub type SharedManager = Arc<Manager>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str, address: Option<&str>, control_port: Option<u16>) -> Device {
+        Device {
+            id: id.to_string(),
+            name: Some("Test Sink".to_string()),
+            kind: "miracast-sink".to_string(),
+            address: address.map(str::to_string),
+            wfd: control_port.map(|port| serde_json::json!({ "control_port": port })),
+        }
+    }
+
+    #[test]
+    fn an_ip_id_is_its_own_target() {
+        let manager = Manager::new("wlan0");
+        assert_eq!(
+            manager.resolve_target("127.0.0.1"),
+            Some("127.0.0.1:7236".parse().unwrap())
+        );
+        assert_eq!(
+            manager.resolve_target("192.168.49.5:7236"),
+            Some("192.168.49.5:7236".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_known_device_resolves_through_its_address_and_advertised_port() {
+        let manager = Manager::new("wlan0");
+        manager.replace_devices(vec![device(
+            "aa:bb:cc:dd:ee:ff",
+            Some("192.168.49.5"),
+            Some(7236),
+        )]);
+        assert_eq!(
+            manager.resolve_target("aa:bb:cc:dd:ee:ff"),
+            Some("192.168.49.5:7236".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_device_without_an_advertised_port_uses_the_default() {
+        let manager = Manager::new("wlan0");
+        manager.replace_devices(vec![device(
+            "aa:bb:cc:dd:ee:ff",
+            Some("192.168.49.5"),
+            None,
+        )]);
+        assert_eq!(
+            manager.resolve_target("aa:bb:cc:dd:ee:ff"),
+            Some("192.168.49.5:7236".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_device_with_no_address_has_no_target_yet() {
+        // Discovery reports hardware addresses, not IPs: the group
+        // address is only known once the sink has joined a group.
+        let manager = Manager::new("wlan0");
+        manager.replace_devices(vec![device("aa:bb:cc:dd:ee:ff", None, Some(7236))]);
+        assert_eq!(manager.resolve_target("aa:bb:cc:dd:ee:ff"), None);
+        assert_eq!(manager.resolve_target("11:22:33:44:55:66"), None);
+    }
+}

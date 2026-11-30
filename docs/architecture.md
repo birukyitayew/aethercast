@@ -212,10 +212,14 @@ Because it is ours, it gives us three things a borrowed device cannot:
   Direct device. The exact checks are in
   [`pc-test-checklist.md`](pc-test-checklist.md).
 - **Casting to the device the user chose.** `StartCast` takes a device id,
-  but the session waits for whichever sink connects first; the source does
-  not yet connect to the sink's control port itself. The client's Cast
-  button therefore starts a session rather than targeting that sink. Filed
-  as an issue; finishing it needs a real sink.
+  and the source now connects out to that sink's control port at its
+  group address (ADR-0005): the session is for the device it was given,
+  and a device that cannot be reached fails naming it. The
+  reverse-connect shape is kept as a fallback for a `cast` with no
+  target. What is still unproven is the group-address resolution
+  against a real sink — whether a TV that joins the group appears in
+  the neighbour table under the hardware address discovery reported.
+  That, and a cast to a physical sink, need the hardware run book.
 - **720p30.** Measured at 0.32–0.81× realtime with OpenH264 on this
   CPU, so 720p needs hardware encoding. 640×480p30 is the default and is
   the format the specification mandates.
@@ -232,15 +236,16 @@ See the ADRs:
 - [ADR-0002](adr/0002-rust-control-gstreamer-media.md) — Rust control plane, GStreamer media plane, daemon + D-Bus + GTK4 + CLI
 - [ADR-0003](adr/0003-license-gpl3.md) — GPL-3.0-or-later, DCO, no CLA
 - [ADR-0004](adr/0004-name-aethercast.md) — the name, and the collision we accept
+- [ADR-0005](adr/0005-source-initiated-cast.md) — the source connects to the sink; reverse-connect kept as a fallback
 
 ## Where the next milestones go
 
 1. **A physical sink.** P2P group formation with a peer, the RTSP server
    bound to the group's address, and a real TV or phone on the other
    end. [`pc-test-checklist.md`](pc-test-checklist.md) is the run book.
-2. **Targeted casting.** `StartCast(device)` must connect to that device's
-   control port instead of waiting for any sink, and `StopCast` must stop
-   the pipeline rather than only forgetting its record.
+2. **Targeted casting.** Done in code, pending a physical sink:
+   `StartCast(device)` connects to that device's control port (ADR-0005).
+   `StopCast` stopping the pipeline is the #19 work, in PR #26.
 3. **720p.** It needs hardware encoding; software encoding is measured
    below realtime at 720p30 on the reference CPU.
 4. **More protocols.** The provider interface is designed for it: Google

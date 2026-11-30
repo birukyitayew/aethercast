@@ -94,7 +94,7 @@ The daemon also works on its own:
 
 ```console
 $ ./target/release/aethercastd discover    # search for sinks
-$ ./target/release/aethercastd cast        # wait for a sink and stream to it
+$ ./target/release/aethercastd cast --device <sink-id>  # cast to that sink
 ```
 
 ## Documentation

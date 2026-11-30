@@ -97,6 +97,33 @@ pub struct Wedge {
 /// Result type for the radio layer.
 pub type RadioResult<T> = std::result::Result<T, Error>;
 
+/// Find a peer's IPv4 address in an ARP table dump.
+///
+/// The table is `IP address HW type Flags HW address Mask Device`, one
+/// entry per line. Only an entry on the given interface whose hardware
+/// address matches one of `macs` counts: on a group interface the only
+/// neighbours are the group's members, but matching the interface as
+/// well means a stale entry from another interface can never hand the
+/// cast to the wrong device.
+pub fn parse_arp_table(table: &str, interface: &str, macs: &[&str]) -> Option<std::net::Ipv4Addr> {
+    let wanted: Vec<String> = macs.iter().map(|mac| mac.to_ascii_lowercase()).collect();
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 || fields[5] != interface {
+            continue;
+        }
+        if wanted
+            .iter()
+            .any(|mac| mac == &fields[3].to_ascii_lowercase())
+        {
+            if let Ok(address) = fields[0].parse() {
+                return Some(address);
+            }
+        }
+    }
+    None
+}
+
 /// Control over the Wi-Fi radio and its Wi-Fi Direct state.
 pub struct Radio {
     sup: Supplicant,
@@ -405,6 +432,21 @@ impl Radio {
         Ok(self.sup.request(&format!("P2P_GROUP_MEMBER {address}"))?)
     }
 
+    /// The group address of a peer, from the neighbour table.
+    ///
+    /// When the source is the Group Owner, a sink that joins the group
+    /// gets an address from the group's DHCP server, and its hardware
+    /// address then appears in the neighbour table on the group
+    /// interface. That is how the source learns the address to connect
+    /// its RTSP session to: discovery only ever reports the peer's
+    /// hardware addresses, never an IP. Both of the peer's addresses are
+    /// tried — the P2P device address and the address its frames came
+    /// from — because the two are not the same.
+    pub fn peer_group_address(interface: &str, macs: &[&str]) -> Option<std::net::Ipv4Addr> {
+        let table = std::fs::read_to_string("/proc/net/arp").ok()?;
+        parse_arp_table(&table, interface, macs)
+    }
+
     /// Check the peer's provisioning method.
     pub fn p2p_prov_disc(&mut self, address: &str) -> RadioResult<String> {
         Ok(self.sup.request(&format!("P2P_PROV_DISC {address} pbc"))?)
@@ -450,5 +492,42 @@ mod tests {
     fn ignores_garbage() {
         assert!(RadioWork::parse("").is_none());
         assert!(RadioWork::parse("not-a-work-line").is_none());
+    }
+
+    #[test]
+    fn the_arp_table_gives_a_peer_its_group_address() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                     192.168.49.5     0x1         0x2         11:22:33:44:55:66     *        p2p-wlan0-0\n\
+                     192.168.49.6     0x1         0x2         aa:bb:cc:dd:ee:ff     *        p2p-wlan0-0\n";
+        assert_eq!(
+            parse_arp_table(table, "p2p-wlan0-0", &["11:22:33:44:55:66"]),
+            Some("192.168.49.5".parse().unwrap())
+        );
+        // Either of the peer's hardware addresses resolves it.
+        assert_eq!(
+            parse_arp_table(table, "p2p-wlan0-0", &["aa:bb:cc:dd:ee:ff"]),
+            Some("192.168.49.6".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn the_arp_table_never_hands_over_another_interface_or_peer() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                     192.168.49.5     0x1         0x2         11:22:33:44:55:66     *        p2p-wlan0-0\n\
+                     192.168.1.9      0x1         0x2         11:22:33:44:55:66     *        wlan0\n";
+        // The same hardware address on the station interface is not the
+        // group address: the cast must go to the group, not the LAN.
+        assert_eq!(
+            parse_arp_table(table, "p2p-wlan0-0", &["11:22:33:44:55:66"]),
+            Some("192.168.49.5".parse().unwrap())
+        );
+        assert_eq!(
+            parse_arp_table(table, "p2p-wlan0-0", &["00:11:22:33:44:55"]),
+            None
+        );
+        assert_eq!(
+            parse_arp_table(table, "p2p-wlan0-1", &["11:22:33:44:55:66"]),
+            None
+        );
     }
 }

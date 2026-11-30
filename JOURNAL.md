@@ -68,6 +68,95 @@ rename, no release, no domain registered.
 no Wi-Fi adapter and no physical Miracast sink, and no hardware claim
 is made.
 
+## 2026-11-30 — StartCast now targets the device it is given (#18)
+
+**Context.** `StartCast(device)` recorded the device id in the new
+`Session` and then called `cast::run` with `Options::default()`, which
+bound the control port and waited for *any* sink to connect. The
+client's Cast button therefore started a session rather than targeting
+the sink the user picked: whichever sink connected first got the
+session. Filed as #18.
+
+**What changed.**
+
+- The handshake in `rtsp.rs` is now shared by both directions: the
+  M1–M7 body moved out of `handle_once` into `Server::handshake`, and
+  `Server::connect_to` connects out to one sink's control port and runs
+  it against that sink. Source-initiated is the primary path; the
+  reverse-connect shape (`rtsp serve`, and a `cast` with no target) is
+  kept as a fallback, and the log says which shape a session used. The
+  design choice is recorded in ADR-0005.
+- `cast::run` takes `target` (an explicit control-port address) and
+  `target_device` (a device id) in `Options`, and the same
+  `Option<&AtomicBool>` cancellation flag #19 introduces, so a stop
+  that lands while connecting — or while waiting for the sink's group
+  address — ends the run instead of starting a stream nobody asked
+  for. With a target, the source connects to it; a connection failure
+  is an error that names the device and the address
+  (`could not connect to device Living Room TV at 192.168.49.5:7236: …`).
+  With a device but no known address and no group, the cast fails fast
+  naming the device instead of waiting for any sink. With neither, it
+  waits as before.
+- A device's address is resolved in `core.rs` (`Manager::device`,
+  `Manager::resolve_target`): an id that parses as an IP or
+  `IP:port`, otherwise the device record's address with the control
+  port it advertised (7236 by default). Discovery only ever reports
+  hardware addresses, so a device with no recorded IP is resolved
+  through the group: once the sink joins, its hardware address appears
+  in the neighbour table on the group interface, and
+  `Radio::peer_group_address` reads `/proc/net/arp` for it
+  (`radio.rs`: `parse_arp_table`, matched on interface *and* hardware
+  address, so a stale entry from another interface can never hand the
+  cast to the wrong device). The wait for it is bounded by
+  `options.wait` and cancellable.
+- `StartCast` (dbus.rs) now passes the device as the target, resolving
+  a known address up front; the client needed no change — it already
+  passes the device id. The CLI gains `cast --sink <host:port>` and
+  `cast --device <id>`, and `rtsp connect --sink <host:port>` for the
+  handshake alone.
+- `StopCast` stopping the cast is the #19 work (PR #26), which this PR
+  is stacked behind in design but not in code: this branch passes
+  `None` for the cancellation flag from the D-Bus thread and the CLI,
+  and the PR notes the dependency. The D-Bus tests poll
+  `ListSessions` rather than waiting on signals, because on this base
+  `emit_signal` still calls `tokio::spawn` outside a runtime — the
+  defect #26 fixes.
+
+**Verification on this VM (no Wi-Fi adapter, no sink).**
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`:
+  clean.
+- `cargo test --workspace` under `dbus-run-session` and `xvfb-run -a`:
+  77 passed (api 2, client 2, daemon 73; daemon was 58). Fifteen new
+  tests, all hardware-free: a Rust fake sink in `rtsp.rs` proves
+  `connect_to` handshakes to `Playing` with the target sink, does not
+  touch a second sink, fails on an unreachable sink, and connects to
+  nobody when cancelled; `cast::run` fails naming an unreachable
+  target and an unknown device (fast, not after a 60 s wait), and a
+  cancelled connect ends cleanly; `resolve_target` and the ARP-table
+  parser are unit-tested; two D-Bus tests prove `StartCast` fails
+  naming an unknown device and connects to a known device's loopback
+  address.
+- Live CLI checks against a listening fake sink in `/tmp`: `rtsp
+  connect --sink 127.0.0.1:17336` walks M1–M7 to `Playing`; `cast
+  --sink 127.0.0.1:17337 --seconds 3 --test-pattern` handshakes and
+  reports `streaming to 127.0.0.1:50000 for 3s`, exit 0; an unreachable
+  sink fails with `could not connect to device 127.0.0.1:19999 at
+  127.0.0.1:19999: Connection refused`; an unknown device fails naming
+  it. The reverse path still works: `rtsp serve` with the mock sink
+  reaches `Playing`.
+
+**Still open.** A real sink is needed to confirm the group-address
+resolution: that a TV joining the group appears in the neighbour table
+under the hardware address discovery reported, and that the source
+then connects to it. `StartCast` does not yet form a group or invite
+the sink itself — on hardware the group has to exist first (CLI:
+`cast --group --device <id>`), and inviting the peer
+(`P2P_CONNECT`) from `StartCast` is the follow-up. Spike 19's RTP
+delivery is still unproven on this VM (UDP sockets are forbidden
+here), so the targeted cast's media arrival is part of the hardware
+check, not of this diff.
+
 ---
 
 ## 2026-10-22 — Discovery was deaf: four bugs on the control interface
