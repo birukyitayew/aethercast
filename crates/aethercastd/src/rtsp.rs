@@ -295,7 +295,64 @@ impl Server {
     /// Returns the session: how far the handshake got, what the sink can
     /// accept, and the RTP port it wants our media on.
     pub fn handle_once(&self, log: &mut dyn FnMut(&str)) -> std::io::Result<Session> {
-        let (mut stream, peer) = self.listener.accept()?;
+        let (stream, peer) = self.listener.accept()?;
+        self.handle_stream(stream, peer, log)
+    }
+
+    /// Wait for a sink to connect, for up to `wait`, or until `cancel` is
+    /// set — whichever comes first.
+    ///
+    /// Returns `Ok(None)` on a timeout or a cancellation, so the caller can
+    /// tell "no sink came" from "the cast was stopped": `handle_once`
+    /// blocks in `accept()` forever, which is what left a cast waiting for
+    /// a sink unstoppable even after this fix landed in the streaming loop.
+    /// The listener is left in blocking mode on every exit, so the
+    /// handshake that follows a successful accept reads as before.
+    pub fn wait_for_sink(
+        &self,
+        log: &mut dyn FnMut(&str),
+        wait: std::time::Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<Option<Session>> {
+        self.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + wait;
+        let outcome = loop {
+            match self.listener.accept() {
+                Ok((stream, peer)) => break Ok(Some((stream, peer))),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if cancel
+                        .map(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+                        .unwrap_or(false)
+                    {
+                        log("the cast was stopped while waiting for a sink");
+                        break Ok(None);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        log("no sink connected before the deadline");
+                        break Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        // The handshake does blocking reads with timeouts; a non-blocking
+        // listener would turn those into `WouldBlock` errors instead.
+        let _ = self.set_nonblocking(false);
+        match outcome {
+            Ok(Some((stream, peer))) => self.handle_stream(stream, peer, log).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Run the WFD handshake against a sink that has already connected.
+    fn handle_stream(
+        &self,
+        mut stream: std::net::TcpStream,
+        peer: std::net::SocketAddr,
+        log: &mut dyn FnMut(&str),
+    ) -> std::io::Result<Session> {
         log(&format!("sink connected from {}", peer));
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -564,5 +621,44 @@ mod tests {
         assert!(wire.starts_with("RTSP/1.0 200 OK\r\n"));
         assert!(wire.contains("CSeq: 2\r\n"));
         assert!(wire.contains("Public: org.wfa.wfd1.0\r\n"));
+    }
+
+    #[test]
+    fn waiting_for_a_sink_returns_none_when_cancelled() {
+        let server = Server::bind(0).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let mut log = |_: &str| {};
+            let started = std::time::Instant::now();
+            // A 60 s wait that must end promptly on cancellation, not at
+            // its deadline: this is the wait phase `StopCast` could never
+            // interrupt before.
+            let outcome = server
+                .wait_for_sink(&mut log, std::time::Duration::from_secs(60), Some(&cancel))
+                .unwrap();
+            assert!(outcome.is_none());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "cancellation took {:?}, expected well under 5 s",
+                started.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn waiting_for_a_sink_times_out_without_a_cancellation() {
+        let server = Server::bind(0).unwrap();
+        let mut log = |_: &str| {};
+        let started = std::time::Instant::now();
+        let outcome = server
+            .wait_for_sink(&mut log, std::time::Duration::from_secs(1), None)
+            .unwrap();
+        assert!(outcome.is_none());
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
