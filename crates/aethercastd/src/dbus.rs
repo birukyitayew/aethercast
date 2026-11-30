@@ -68,14 +68,17 @@ impl ManagerInterface {
     /// The device is the target, not a label: the cast thread resolves
     /// its control-port address (from the device record, or from the
     /// Wi-Fi Direct group it joins) and connects out to it, and a device
-    /// that cannot be reached fails the session naming it. `StopCast`
-    /// cancelling the thread is the #19 work (PR #26): until that lands
-    /// the thread is passed no cancellation flag, so a stop removes the
-    /// record but cannot interrupt a cast already in flight.
+    /// that cannot be reached fails the session naming it. The cast
+    /// thread takes the session's cancellation flag, so `StopCast`
+    /// interrupts a cast already in flight (#19): the flag is flipped,
+    /// the session is reported `stopped`, and the record is removed.
     async fn start_cast(&self, device: String, profile: String) -> zbus::fdo::Result<String> {
         let session = self.0.new_session(&device);
         let manager = self.0.clone();
         let session_id = session.id.clone();
+        // The cast thread takes its own clone of the session's cancellation
+        // flag, so `StopCast` can stop it after the record is gone.
+        let token = self.0.cancel_token(&session_id);
 
         // The cast itself is long running, so it goes to a thread and the
         // method returns as soon as the session exists.
@@ -105,7 +108,10 @@ impl ManagerInterface {
             let mut log = |line: &str| {
                 eprintln!("[cast] {line}");
             };
-            match crate::cast::run(&manager, &profile, &options, &mut log, None) {
+            match crate::cast::run(&manager, &profile, &options, &mut log, token.as_deref()) {
+                // If the session was stopped, the record is already gone
+                // and this update is a no-op; the `stopped` signal was
+                // emitted by `request_stop` itself.
                 Ok(()) => manager.update_session(&session_id_in_thread, "stopped", None),
                 Err(e) => {
                     manager.update_session(&session_id_in_thread, "failed", Some(e.to_string()))
@@ -118,7 +124,7 @@ impl ManagerInterface {
 
     /// Stop a casting session.
     async fn stop_cast(&self, session: String) -> bool {
-        self.0.remove_session(&session)
+        self.0.request_stop(&session)
     }
 }
 
@@ -316,10 +322,8 @@ mod tests {
             return;
         };
         let manager = std::sync::Arc::new(crate::core::Manager::new("wlan0"));
-        // No `set_bus` here: on this base `emit_signal` calls
-        // `tokio::spawn`, which panics in the cast thread — the defect
-        // PR #26 fixes by capturing the runtime handle. The tests
-        // therefore poll `ListSessions` instead of waiting on signals.
+        // This test polls `ListSessions` rather than waiting on signals,
+        // so it needs no bus attached.
         connection
             .object_server()
             .at(OBJECT_PATH, ManagerInterface(manager))
@@ -350,6 +354,117 @@ mod tests {
                 .is_some_and(|detail| detail.contains("aa:bb:cc:dd:ee:ff")),
             "the session did not fail naming the device: {failed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_cast_stops_a_cast_mid_handshake_and_tells_the_client() {
+        // The test needs a session bus; `dbus-run-session` provides one.
+        let Ok(connection) = zbus::Connection::session().await else {
+            eprintln!("no session bus: skipping");
+            return;
+        };
+        let manager = std::sync::Arc::new(crate::core::Manager::new("wlan0"));
+        manager.set_bus(connection.clone());
+        connection
+            .object_server()
+            .at(OBJECT_PATH, ManagerInterface(manager))
+            .await
+            .unwrap();
+        let name = unique_name("stopcast");
+        connection.request_name(name.as_str()).await.unwrap();
+
+        let proxy = ManagerApiProxy::builder(&connection)
+            .destination(name.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let mut signals = proxy.receive_session_state_changed().await.unwrap();
+
+        // A sink that accepts the connection and then never answers: the
+        // source connects to it and blocks in the handshake's first read
+        // (10 s timeout). That is the stoppable phase reachable over
+        // D-Bus now that `StartCast` targets the device it is given —
+        // the old version of this test stopped a cast while it waited
+        // for any sink to connect, a phase `StartCast` no longer
+        // reaches. When the cast thread exits, the sink sees the
+        // connection drop.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disconnected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connected_in_thread = connected.clone();
+        let disconnected_in_thread = disconnected.clone();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            connected_in_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Read until the source goes away; never answer.
+            let mut buf = [0u8; 1024];
+            use std::io::Read;
+            while stream.read(&mut buf).map(|n| n > 0).unwrap_or(false) {}
+            disconnected_in_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let session = proxy
+            .start_cast(format!("127.0.0.1:{port}"), String::new())
+            .await
+            .unwrap();
+        assert!(!session.is_empty());
+
+        // Wait until the source has really connected: the cast thread
+        // is then blocked in the handshake.
+        let joined = async {
+            for _ in 0..50 {
+                if connected.load(std::sync::atomic::Ordering::SeqCst) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            false
+        }
+        .await;
+        assert!(joined, "the cast never connected to the sink");
+
+        assert!(proxy.stop_cast(session.clone()).await.unwrap());
+
+        // The client must hear `stopped` for this session. The thread
+        // also reports "connecting" when it starts, so any earlier signal
+        // is skipped.
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use futures_util::StreamExt;
+            loop {
+                let received = signals.next().await.expect("the signal stream ended");
+                let args = received.args().unwrap();
+                if args.session == session && args.state == "stopped" {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "no SessionStateChanged(stopped) arrived");
+
+        // The record is gone: a second cast cannot mistake it for live.
+        assert_eq!(proxy.list_sessions().await.unwrap(), "[]");
+        // A second stop has nothing to stop.
+        assert!(!proxy.stop_cast(session.clone()).await.unwrap());
+
+        // The cast thread must have exited — a stop that lands
+        // mid-handshake waits out one 10 s read timeout, so this is
+        // bounded by that, not by the 60 s wait. The sink sees it
+        // because the source's connection drops.
+        let gone = async {
+            for _ in 0..150 {
+                if disconnected.load(std::sync::atomic::Ordering::SeqCst) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            false
+        }
+        .await;
+        assert!(gone, "the cast thread is still connected after StopCast");
     }
 
     #[tokio::test]

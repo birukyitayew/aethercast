@@ -4,6 +4,89 @@ A running record of decisions, experiments, dead ends, and lessons. Newest entri
 
 ---
 
+## 2026-11-30 — StopCast now stops the cast (#19)
+
+**Context.** `StopCast` only removed the session record. The thread
+`StartCast` spawned kept the pipeline in `Playing` until its `seconds`
+deadline (30 s by default): the client was told the session was gone
+while the TV was still showing the screen, and a second cast could start
+while the first was still streaming.
+
+**What changed.**
+
+- `Manager` keeps one `Arc<AtomicBool>` per live session
+  (`core.rs`: `cancellations`, created by `new_session`). `request_stop`
+  flips the flag, updates the session to `stopped` — which emits
+  `SessionStateChanged` through the existing `update_session` — and only
+  then removes the record. Unknown and already-stopped sessions return
+  false. A flag, not a `JoinHandle`: joining the thread from the async
+  D-Bus handler would block the bus while the pipeline tears down, and
+  the detached thread already self-reports completion.
+- `cast::run` takes `cancel: Option<&AtomicBool>` (the CLI passes `None`).
+  The streaming loop was extracted as `stream_until_done`, which checks
+  the flag each 200 ms bus poll and leaves the pipeline in `Null` either
+  way; a stop is noticed within ~200 ms plus teardown, not at the
+  deadline. A stop during the handshake skips streaming entirely.
+- The wait for a sink was unstoppable too: `handle_once` blocked in
+  `accept()` forever, and `options.wait` was only a log line.
+  `rtsp::Server::wait_for_sink` polls the listener every 200 ms until
+  the wait elapses or the flag is set, and returns `Ok(None)` for either;
+  `handle_once` keeps its exact behaviour (accept, then the handshake,
+  now shared with `connect_to` through `handle_stream`). The
+  source-initiated path (`connect_to`) checks the flag while connecting,
+  and the listen path in `cast::run` uses `wait_for_sink` instead of
+  `handle_once`. One side effect, and a fix in its own right: the logged
+  "up to Ns" wait is now a real deadline.
+- `StopCast` calls `request_stop`; `StartCast` hands the thread its own
+  clone of the flag, so a stop after the record is gone still works.
+
+**Found while testing.** `emit_signal` called `tokio::spawn`, which
+panics outside a runtime — and the cast thread and the discovery watcher
+are plain `std` threads. The first `update_session` from either killed
+the thread outright, so a cast started over D-Bus died before it bound
+its port. `set_bus` now captures the runtime `Handle` (it always runs
+inside the runtime) and `emit_signal` spawns through it; with no handle
+the signal is dropped instead of panicking a thread. This heals the
+watcher too.
+
+**Verification on this VM (no Wi-Fi adapter, no sink).**
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`:
+  clean.
+- `cargo test --workspace` under `dbus-run-session` and `xvfb-run -a`:
+  86 passed (api 2, client 2, daemon 82), 0 failed, after the rebase
+  onto main (which added #18's tests). Nine new tests from this change,
+  all hardware-free: `request_stop` flips the flag, reports
+  `stopped` and removes the record (plus unknown/double-stop);
+  cancellation ends a real test-pattern pipeline in well under 5 s of a
+  30 s stream with the pipeline left in `Null`; `wait_for_sink` returns
+  `None` promptly on cancellation and on timeout; and a D-Bus test that
+  starts a cast to a sink that accepts the connection but never answers,
+  stops it mid-handshake, hears `SessionStateChanged(stopped)`, sees the
+  session gone, and proves the thread exited because the sink sees the
+  connection drop. (Rebased onto main after #18: the original D-Bus test
+  stopped a cast while it waited for any sink to connect, a phase
+  `StartCast` no longer reaches now that it targets the device it is
+  given; the prompt interruption of the wait itself is still covered by
+  the `wait_for_sink` tests.)
+- Spike 04 (`TEST_PATTERN=1 NO_AUDIO=1`): §1 and §2 pass (video PID
+  0x1011, h264, largest PCR gap 33 ms). §3 fails only because this VM
+  forbids packet capture (`dumpcap: Operation not permitted`).
+- Spike 19 (`TEST_PATTERN=1 NO_AUDIO=1`): the TCP handshake completes
+  (M1–M7, `Playing`) and the source streams for 12 s, but the sink
+  receives 0 RTP packets — this VM forbids UDP sockets outright (even a
+  plain Python loopback `sendto` fails with `Operation not permitted`),
+  so no datagram can be sent or received here. The media path itself is
+  untouched by this diff.
+
+**Still open.** A real sink is needed to confirm the TV stops receiving
+immediately on `StopCast`. Known residual: a second cast started within
+~200 ms of a stop can fail to bind the RTSP port while the first thread
+is still tearing down; and a stop that lands mid-handshake waits out
+one 10 s read timeout.
+
+---
+
 ## 2026-11-30 — Name-clearance sweep, second run (#7)
 
 **Context.** ADR-0004's pre-release gate requires a clearance pass
