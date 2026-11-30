@@ -116,6 +116,17 @@ struct CastArgs {
     /// group has to share the station's channel.
     #[arg(long)]
     freq: Option<u32>,
+    /// Cast to this sink's control-port address, for example
+    /// `192.168.49.5:7236`. The source connects out to it instead of
+    /// waiting for a sink to connect.
+    #[arg(long)]
+    sink: Option<std::net::SocketAddr>,
+    /// Cast to this device, by the id discovery reported. Its address is
+    /// resolved from the device record, or from the Wi-Fi Direct group it
+    /// joins when `--group` is given; a device that cannot be resolved
+    /// fails the cast naming it.
+    #[arg(long)]
+    device: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -173,6 +184,19 @@ struct P2pConnectArgs {
 enum RtspCommand {
     /// Listen for a sink and run the WFD handshake with it.
     Serve(RtspServeArgs),
+    /// Connect to one sink's control port and run the WFD handshake
+    /// against it.
+    Connect(RtspConnectArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct RtspConnectArgs {
+    /// The sink's control-port address, for example `192.168.49.5:7236`.
+    #[arg(long)]
+    sink: std::net::SocketAddr,
+    /// Stop after this many seconds.
+    #[arg(long, default_value_t = 60)]
+    seconds: u32,
 }
 
 #[derive(clap::Args, Debug)]
@@ -289,6 +313,7 @@ fn main() -> Result<()> {
         Command::Media(MediaCommand::Probe) => media_probe(&cli),
         Command::Media(MediaCommand::Test(args)) => media_test(&cli, args),
         Command::Rtsp(RtspCommand::Serve(args)) => rtsp_serve(&cli, args),
+        Command::Rtsp(RtspCommand::Connect(args)) => rtsp_connect(&cli, args),
         Command::P2p(P2pCommand::Group(args)) => p2p_group(&cli, open_radio(&cli)?, args),
         Command::P2p(P2pCommand::Connect(args)) => p2p_connect(&cli, open_radio(&cli)?, args),
         Command::P2p(P2pCommand::Listen(args)) => p2p_listen(&cli, open_radio(&cli)?, args),
@@ -315,8 +340,10 @@ fn open_radio(cli: &Cli) -> Result<Radio> {
 
 /// Cast to a sink.
 ///
-/// The sink connects to our RTSP control port, we negotiate with it, and
-/// then the media pipeline starts streaming to the RTP port it asked for.
+/// With `--sink` or `--device` the source connects out to that sink, runs
+/// the handshake against it, and then streams to the RTP port it asked
+/// for. With neither, the sink connects to our RTSP control port instead
+/// — the reverse-connect fallback, for whichever sink connects first.
 fn cast(cli: &Cli, args: &CastArgs) -> Result<()> {
     let manager = core::Manager::new(&cli.iface);
     let profile = media::Profile {
@@ -335,6 +362,8 @@ fn cast(cli: &Cli, args: &CastArgs) -> Result<()> {
         seconds: args.seconds,
         group: args.group,
         freq: args.freq,
+        target: args.sink,
+        target_device: args.device.clone(),
     };
     let mut log = |line: &str| {
         if cli.json {
@@ -343,7 +372,7 @@ fn cast(cli: &Cli, args: &CastArgs) -> Result<()> {
             println!("{line}");
         }
     };
-    cast::run(&manager, &profile, &options, &mut log)
+    cast::run(&manager, &profile, &options, &mut log, None)
 }
 
 /// Decode a WFD information element, under both candidate bit layouts.
@@ -582,6 +611,33 @@ fn rtsp_serve(cli: &Cli, args: &RtspServeArgs) -> Result<()> {
             }
         }
     }
+}
+
+/// Run the WFD RTSP handshake against one sink: connect out to its
+/// control port and negotiate M1–M7 with it.
+fn rtsp_connect(cli: &Cli, args: &RtspConnectArgs) -> Result<()> {
+    let mut log = |line: &str| {
+        if cli.json {
+            println!("{}", serde_json::json!({ "event": line }));
+        } else {
+            println!("{line}");
+        }
+    };
+    let session = rtsp::Server::connect_to(
+        args.sink,
+        &mut log,
+        std::time::Duration::from_secs(args.seconds as u64),
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("could not connect to the sink at {}: {e}", args.sink))?;
+    let Some(session) = session else {
+        return Ok(());
+    };
+    log(&format!("handshake reached {:?}", session.stage));
+    if let Some(caps) = &session.capabilities {
+        log(&format!("sink capabilities: {caps:?}"));
+    }
+    Ok(())
 }
 
 /// Report what the media pipeline can use on this machine.

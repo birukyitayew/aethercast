@@ -116,7 +116,8 @@ without an address means no peer has joined yet.
 
 ## 5. The WFD handshake against the real sink
 
-With the group up and the sink connected:
+With the group up and the sink connected — or, for the targeted path,
+with the sink's group address known:
 
 ```console
 $ ./target/release/aethercastd rtsp serve --iface "$IFACE" --port 7236 --seconds 120
@@ -126,11 +127,37 @@ Expected: the log walks M1 through M7 (M1 `OPTIONS`, M2 `200 OK`, M3
 capabilities, M4 format selection, M5 `SETUP` trigger, M6 transport, M7
 `PLAY`), then `handshake reached Playing` and the sink's capabilities.
 
+The targeted shape, which is what `StartCast` now uses — the source
+connects out to the sink instead of waiting for it:
+
+```console
+$ ./target/release/aethercastd rtsp connect --iface "$IFACE" --sink 192.168.49.5:7236 --seconds 120
+```
+
+Expected: `connecting to the sink at 192.168.49.5:7236`, then the same
+M1–M7 walk and `handshake reached Playing`. Use the sink's actual group
+address from item 4 (the address its neighbour entry reports).
+
 Pass: `Playing`, with a sane `rtp_port0`. If the sink refuses M4, record the
 formats it advertised; that is a compatibility finding, not a bug in the
 handshake.
 
 ## 6. A cast to a physical sink
+
+```console
+$ ./target/release/aethercastd cast --iface "$IFACE" --group --device <sink-id> --seconds 60
+```
+
+Expected: the group comes up, the sink joins it, the source resolves
+the sink's group address and connects to it (the log says
+`connecting to the sink at <sink-ip>:7236`), the handshake reaches
+`Playing`, `streaming to <sink-ip>:<rtp-port>` appears, and the sink shows
+the screen for the duration. Use the sink id from item 3
+(`discover` prints it). If the sink never joins, the cast must fail
+naming the device — not serve whichever sink appears.
+
+The untargeted shape still works as a fallback, and is what the old
+check ran:
 
 ```console
 $ ./target/release/aethercastd cast --iface "$IFACE" --group --seconds 60
