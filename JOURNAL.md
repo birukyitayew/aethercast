@@ -4,6 +4,72 @@ A running record of decisions, experiments, dead ends, and lessons. Newest entri
 
 ---
 
+## 2026-11-30 — Name-clearance sweep, second run (#7)
+
+**Context.** ADR-0004's pre-release gate requires a clearance pass
+before the first Flathub submission, domain registration, or public
+announcement. The first sweep (2026-10-20) covered GitHub, npm, and
+PyPI only. This one re-runs it across GitHub, GitLab, npm, PyPI,
+crates.io, Flathub, Docker Hub, domains, handles, app stores, and a
+public web search for registered trademarks (USPTO, EUIPO, UK IPO).
+Full record: `docs/name-clearance-2026-11-30.md`.
+
+**Verdict: no live trademark in the casting/display category, no
+rename trigger fires, the name stays `AetherCast`.** Two findings are
+new since October and are recorded rather than hidden:
+
+- A live commercial product called `aetherCAST` sells podcast
+  publishing at <https://aethercast.studio/> (early access, $29/$99
+  per month; page fetched 2026-11-30). Different category from
+  display casting, no registered trademark surfaced — so it does not
+  meet the ADR-0004 trigger — but it is a live commercial use of the
+  identical name in an adjacent streaming/publishing category, and a
+  lawyer should assess likelihood of confusion before any commercial
+  use of our name.
+- A small public repo, `wencilyngarnica/mirror-screen`, names an
+  "Offline Screen Mirroring Application" `aethercast` in its
+  `package.json` — same category, but a one-day stub (created and last
+  updated 2026-06-10, 0 stars, `private: true`, unpublished, no
+  trademark). The closest same-category live use after dormant
+  ubports; a common-law item for the lawyer, not a trigger.
+
+**The rest of the sweep.** GitHub code search returns 44 repos
+matching `aethercast`; all 44 were reviewed. Besides the above: the
+dormant prior art (`ubports/aethercast`, archived 2022-11-24, migrated
+to GitLab; `fredldotme/aethercast`, a stale 2022 copy of its README),
+~15 weather apps using the name as a forecast pun, podcast/audio
+projects, time-series forecasting, gesture sandboxes, and stubs.
+No `aethercast` package on npm, PyPI, or crates.io; no Flathub app or
+Docker Hub image; no `AetherCast` app on Google Play or the App Store
+(web-search evidence). No exact `aethercast` GitHub user exists.
+`aethercast.com` appeared on a 1 December 2022 .COM drop list; its
+current status was not verified from a registrar, and the domain stays
+pending. The GitLab page for the migrated ubports project could not be
+fetched from this machine (gitlab.com blocked by the fetch policy) —
+re-check before the first release.
+
+**What this is not.** This is a registry-and-web sweep by a
+non-lawyer, without signing in to any register and without paying for
+a search. It is **not** a full legal trademark clearance and must not
+be cited as one. Still owed to a lawyer / full search: direct queries
+of USPTO Trademark Search, EUIPO eSearch plus / TMview, UK IPO, and
+WIPO (exact, fuzzy, and phonetic, Classes 9 and 42), a common-law use
+check, close-variant screening, a registrar check for
+`aethercast.com` / `.org` / `.io` / `.app`, and a watch for new
+filings. Those items are listed in the clearance note.
+
+**What changed.** New `docs/name-clearance-2026-11-30.md`; a
+"Second sweep, 2026-11-30" section and a pointer to the note in
+`docs/adr/0004-name-aethercast.md`; this entry. No code touched, no
+rename, no release, no domain registered.
+
+**Verification.** Docs only, so no cargo gate beyond `cargo fmt
+--check`, which is clean (exit 0, no output). No hardware involved; this machine has
+no Wi-Fi adapter and no physical Miracast sink, and no hardware claim
+is made.
+
+---
+
 ## 2026-10-22 — Discovery was deaf: four bugs on the control interface
 
 **Context.** Checklist item 3 (discovery) reported no peers while the TV was in
