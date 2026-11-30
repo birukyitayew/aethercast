@@ -15,6 +15,44 @@ The project started under the working name **AetherCast**. The name-clearance re
 
 A registry sweep (GitHub repo search, npm, PyPI) on 2026-10-20 found **no** live conflict in code or package registries — `ubports/aethercast` is archived, and no `aethercast` package is published on npm or PyPI.
 
+### Second sweep, 2026-11-30 (Issue #7)
+
+A fresh sweep ran on 2026-11-30 across GitHub, GitLab, npm, PyPI,
+crates.io, Flathub, Docker Hub, domains, handles, app stores, and a
+public web search for registered trademarks (USPTO, EUIPO, UK IPO).
+Full record: [`docs/name-clearance-2026-11-30.md`](name-clearance-2026-11-30.md).
+
+- **No live trademark in the casting/display category was found, and
+  no rename trigger fires.** The name stays `AetherCast`.
+- Two live uses of the same name are new since 2026-10-20 and are
+  recorded, not hidden: (1) a live commercial podcast-publishing
+  product, `aetherCAST` at <https://aethercast.studio/> (early
+  access, $29/$99 per month) — a different category from display
+  casting, so it does not fire the trigger, but a lawyer should
+  assess likelihood of confusion before any commercial use of our
+  name; (2) a small public repo,
+  [`wencilyngarnica/mirror-screen`](https://github.com/wencilyngarnica/mirror-screen),
+  whose `package.json` names an "Offline Screen Mirroring
+  Application" `aethercast` — same category, but a one-day stub, 0
+  stars, unpublished (`private: true`), no trademark.
+- GitHub now returns 44 repositories matching `aethercast`; all were
+  reviewed. The rest are weather apps (the name as a weather pun),
+  podcast/audio projects, time-series forecasting, gesture sandboxes,
+  and stubs — none a display-casting product, package, or registered
+  mark.
+- No `aethercast` package on npm, PyPI, or crates.io; no Flathub app
+  or Docker Hub image; no `AetherCast` app on Google Play or the App
+  Store (web-search evidence, not signed-in registry queries).
+- `aethercast.com` appeared on a 1 December 2022 .COM drop list; its
+  current status was not verified from a registrar. The domain stays
+  pending.
+- **This sweep is NOT a full legal trademark clearance.** The
+  official registers (USPTO Trademark Search, EUIPO eSearch plus, UK
+  IPO) are interactive and were not queried directly; no common-law
+  search, phonetic-variant search, or legal opinion was obtained. The
+  full list of what a lawyer/full search must still check is in the
+  clearance note.
+
 The collision is therefore real but **historic and dormant**, not active. The research proposed alternatives (`castrel`, `beamcast`, `lumenplay`, `signalcast`, `castwave`, `mirrorling`; `lumenbeam` rejected — Lumenpulse lighting products; `waveline`, `screenbeam`, `prismatic` rejected on package conflicts) and the project was briefly renamed to `castrel` while that was being reviewed.
 
 The maintainer's decision is to **keep `AetherCast`**, on the grounds that:
@@ -62,7 +100,7 @@ the daemon keeps the plain name — the name a client library looks up.
 2. **No trademark use.** The name is used nominatively, as a project name. We make no claim over the name and will not register it as a trademark.
 3. **Clearance gate before the first release.** Before the first Flathub submission, domain registration, or any public announcement, a clearance pass must run:
    - trademark search — registered and common-law — in the US, EU, and UK,
-   - code-host, package registry, and app-ID search (GitHub, GitLab, npm, PyPI, crates.io, Flathub, Docker Hub),
+   - code-host, package registry, and app-ID search (GitHub, GitLab, npm, PyPI, crates.io, Flathub, Docker Hub) — run 2026-11-30, see [`docs/name-clearance-2026-11-30.md`](name-clearance-2026-11-30.md); re-run at release time,
    - domain, social handle, and app-store availability; spelling and read-aloud test,
    - brand-usage review: avoid "Miracast" and "Wi-Fi CERTIFIED" in marketing, since both are licensed marks with usage rules,
    - similar-product search in adjacent categories (broadcast, streaming, presentation software).
