@@ -5,6 +5,8 @@
 //! the bus must never disagree about what the daemon is doing, and neither
 //! of them should own state that the other one also owns.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aethercast_api::{Diagnostics, Session, StationStatus, INTERFACE, OBJECT_PATH};
@@ -47,8 +49,32 @@ pub struct Manager {
     devices: Mutex<Vec<Device>>,
     sessions: Mutex<Vec<Session>>,
     next_session: Mutex<u64>,
+    /// One cancellation flag per live session, so that `StopCast` can stop
+    /// the thread `StartCast` started.
+    ///
+    /// The flag is the whole mechanism, deliberately: the cast thread is
+    /// detached, and joining it from the D-Bus handler would block the bus
+    /// while the pipeline tears down. The thread polls the flag every
+    /// 200 ms (the bus-poll cadence in the streaming loop, and the accept
+    /// poll while waiting for a sink), tears the pipeline down, and exits;
+    /// its completion handler then finds the record already gone and does
+    /// nothing. The thread keeps its own `Arc` clone, so removing the
+    /// record — and with it the map entry — never disarms a stop that is
+    /// already in flight.
+    cancellations: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// The bus connection, so that the daemon can emit signals.
     bus: Mutex<Option<zbus::Connection>>,
+    /// The runtime that owns the bus connection, so that signals can be
+    /// sent from the daemon's plain threads.
+    ///
+    /// `emit_signal` used to call `tokio::spawn`, which panics outside a
+    /// runtime — and the cast thread and the discovery watcher are plain
+    /// `std` threads. The first `update_session` from either of them
+    /// killed the thread outright, so a cast started over D-Bus died
+    /// before it bound its port and a discovered device killed the
+    /// watcher. The handle is captured where the connection is handed
+    /// over, which always runs inside the runtime.
+    runtime: Mutex<Option<tokio::runtime::Handle>>,
 }
 
 impl Manager {
@@ -60,13 +86,16 @@ impl Manager {
             devices: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             next_session: Mutex::new(1),
+            cancellations: Mutex::new(HashMap::new()),
             bus: Mutex::new(None),
+            runtime: Mutex::new(None),
         }
     }
 
     /// Remember the bus connection, so that signals can be emitted.
     pub fn set_bus(&self, connection: zbus::Connection) {
         *self.bus.lock().unwrap() = Some(connection);
+        *self.runtime.lock().unwrap() = tokio::runtime::Handle::try_current().ok();
     }
 
     /// Emit a signal on the bus.
@@ -88,11 +117,19 @@ impl Manager {
             Ok(message) => {
                 let connection = connection.clone();
                 // The bus is asynchronous, and a failure to notify is not
-                // worth failing the daemon over.
-                tokio::spawn(async move {
-                    let _ = connection.send(&message).await;
-                });
-                true
+                // worth failing the daemon over. The send is spawned on
+                // the runtime captured by `set_bus`: `tokio::spawn` here
+                // would panic in the daemon's plain threads, which have
+                // no runtime context.
+                match self.runtime.lock().unwrap().clone() {
+                    Some(handle) => {
+                        handle.spawn(async move {
+                            let _ = connection.send(&message).await;
+                        });
+                        true
+                    }
+                    None => false,
+                }
             }
             Err(_) => false,
         }
@@ -298,7 +335,46 @@ impl Manager {
             detail: None,
         };
         self.sessions.lock().unwrap().push(session.clone());
+        self.cancellations
+            .lock()
+            .unwrap()
+            .insert(id, Arc::new(AtomicBool::new(false)));
         session
+    }
+
+    /// The cancellation flag for a session, if it is still live.
+    ///
+    /// The cast thread takes a clone when it starts, so a flag handed out
+    /// here keeps working after the session is removed.
+    pub fn cancel_token(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        self.cancellations.lock().unwrap().get(id).cloned()
+    }
+
+    /// Stop a session: signal its cast thread, report the session as
+    /// stopped, and then remove the record.
+    ///
+    /// The order is the point. Updating first emits `SessionStateChanged`
+    /// with `stopped` while the record still exists, so a client watching
+    /// the bus hears the stop; only then is the record removed. Before
+    /// this, `StopCast` only removed the record, and the thread kept the
+    /// pipeline in `Playing` until its `seconds` deadline — the client
+    /// was told the session was gone while the TV was still showing the
+    /// screen.
+    ///
+    /// Returns false for an unknown session, and for one that has already
+    /// been stopped: the record is gone after the first stop, so a second
+    /// stop has nothing to stop.
+    pub fn request_stop(&self, id: &str) -> bool {
+        let exists = { self.sessions.lock().unwrap().iter().any(|s| s.id == id) };
+        if !exists {
+            return false;
+        }
+        if let Some(flag) = self.cancel_token(id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.update_session(id, "stopped", None);
+        self.remove_session(id);
+        true
     }
 
     /// Update a session's state.
@@ -328,7 +404,14 @@ impl Manager {
         let mut sessions = self.sessions.lock().unwrap();
         let before = sessions.len();
         sessions.retain(|s| s.id != id);
-        sessions.len() != before
+        let removed = sessions.len() != before;
+        drop(sessions);
+        if removed {
+            // The cast thread keeps its own clone of the flag, so dropping
+            // the map entry does not disarm a stop already in flight.
+            self.cancellations.lock().unwrap().remove(id);
+        }
+        removed
     }
 
     /// A snapshot of the environment.
@@ -442,5 +525,49 @@ mod tests {
         manager.replace_devices(vec![device("aa:bb:cc:dd:ee:ff", None, Some(7236))]);
         assert_eq!(manager.resolve_target("aa:bb:cc:dd:ee:ff"), None);
         assert_eq!(manager.resolve_target("11:22:33:44:55:66"), None);
+    }
+
+    #[test]
+    fn request_stop_signals_the_thread_then_removes_the_session() {
+        let manager = Manager::new("wlan0");
+        let session = manager.new_session("aa:bb:cc:dd:ee:ff");
+        let flag = manager.cancel_token(&session.id).unwrap();
+        assert!(!flag.load(Ordering::SeqCst));
+
+        assert!(manager.request_stop(&session.id));
+        assert!(flag.load(Ordering::SeqCst));
+        // The session went through "stopped" (which emits
+        // `SessionStateChanged` when a bus is attached) and is now gone:
+        // a client can no longer see it, and a second cast cannot mistake
+        // it for a live one.
+        assert!(manager.sessions().is_empty());
+        assert!(manager.cancel_token(&session.id).is_none());
+    }
+
+    #[test]
+    fn request_stop_on_an_unknown_session_returns_false() {
+        let manager = Manager::new("wlan0");
+        assert!(!manager.request_stop("session-99"));
+    }
+
+    #[test]
+    fn a_stopped_session_cannot_be_stopped_twice() {
+        let manager = Manager::new("wlan0");
+        let session = manager.new_session("aa:bb:cc:dd:ee:ff");
+        assert!(manager.request_stop(&session.id));
+        assert!(!manager.request_stop(&session.id));
+    }
+
+    #[test]
+    fn a_finished_session_keeps_its_record_until_stopped() {
+        // A cast that ends on its own reports "stopped" but stays listed:
+        // only `request_stop` removes a record.
+        let manager = Manager::new("wlan0");
+        let session = manager.new_session("aa:bb:cc:dd:ee:ff");
+        manager.update_session(&session.id, "stopped", None);
+        assert_eq!(manager.sessions().len(), 1);
+        assert_eq!(manager.sessions()[0].state, "stopped");
+        assert!(manager.request_stop(&session.id));
+        assert!(manager.sessions().is_empty());
     }
 }
