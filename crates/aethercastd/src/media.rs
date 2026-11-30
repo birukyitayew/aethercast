@@ -9,7 +9,16 @@
 //! * MPEG-TS with the WFD PID map: PMT `0x0100`, PCR `0x1000`, video
 //!   `0x1011`, audio `0x1100`. `mpegtsmux` exposes request pads named after
 //!   the decimal PID, so the video pad is `sink_4113` and the audio pad is
-//!   `sink_4352`.
+//!   `sink_4352`; it exposes no dedicated PAT/PMT/PCR PID *properties*,
+//!   but its `prog-map` structure does set them: `PMT_1` is the PMT PID
+//!   and `PCR_1` the PCR PID for program 1 (the program number `tsmux`
+//!   assigns to the default program — `PMT_0`/`PCR_0` are silently
+//!   ignored). Setting both makes the muxer emit standalone PCR packets
+//!   on `0x1000` instead of carrying the PCR on the first video PID.
+//!   Verified byte-for-byte against GStreamer 1.24.2 on this machine; see
+//!   the journal entry for issue #13, including the quirks it leaves:
+//!   the standalone PCR packets all carry continuity counter 0, and the
+//!   first one is emitted on PID 0x0000.
 //! * `alignment=7`, so at most seven 188 byte TS packets per datagram, and
 //!   `rtpmp2tpay` with payload type 33 and an MTU of 1400 — seven packets
 //!   plus RTP, UDP and IPv4 headers come to 1356 bytes.
@@ -53,6 +62,32 @@ pub const PID_AUDIO: i32 = 0x1100;
 /// Request pad names `mpegtsmux` uses for the WFD PIDs.
 pub const VIDEO_PAD: &str = "sink_4113";
 pub const AUDIO_PAD: &str = "sink_4352";
+
+/// The program number `tsmux` assigns to the single program in the
+/// stream. The `prog-map` keys are `PMT_<program>` and `PCR_<program>`,
+/// so for the default program they are `PMT_1` and `PCR_1`.
+pub const PROGRAM_NUMBER: u32 = 1;
+
+/// The `prog-map` structure that pins the muxer to the WFD PID map.
+///
+/// `mpegtsmux` has no PAT/PMT/PCR PID properties, but its `prog-map`
+/// property — a `GstStructure` — is read when each sink pad's stream is
+/// created (`gst_base_ts_mux_create_pad_stream` in GStreamer 1.24.2,
+/// `subprojects/gst-plugins-bad/gst/mpegtsmux/gstbasetsmux.c`):
+/// `PMT_<program>` (an unsigned int) sets the PMT PID and `PCR_<program>`
+/// (an int) sets the PCR PID, after which `tsmux` emits standalone
+/// PCR-only packets on that PID (`tsmux_write_stream_packet` in
+/// `tsmux/tsmux.c`) and writes it into the PMT. The field types matter:
+/// the PMT PID is read with `gst_structure_get_uint` and the PCR PID
+/// with `G_TYPE_INT`, so a mistyped field is silently ignored — as is a
+/// key for the wrong program number.
+pub fn wfd_prog_map() -> gst::Structure {
+    // The keys carry the program number: PMT_1 / PCR_1 for program 1.
+    gst::Structure::builder("application/x-gst-tsmux-program-map")
+        .field(format!("PMT_{PROGRAM_NUMBER}"), PID_PMT as u32)
+        .field(format!("PCR_{PROGRAM_NUMBER}"), PID_PCR)
+        .build()
+}
 
 /// RTP payload type for MPEG-TS.
 pub const RTP_PAYLOAD_TYPE: i32 = 33;
@@ -204,12 +239,15 @@ pub fn build(profile: &Profile, sink: &Sink) -> Result<Pipeline> {
     let mux = gst::ElementFactory::make("mpegtsmux").build()?;
     // Seven TS packets per datagram, for UDP streaming.
     set_number(&mux, "alignment", 7);
-    //
     // The WFD PIDs are chosen by the *request pad names* below, not by a
-    // property: `sink_4113` is 0x1011 and `sink_4352` is 0x1100. GStreamer
-    // 1.28's mpegtsmux exposes no PAT/PMT PID properties, so the PCR lands
-    // on the first video PID rather than on the 0x1000 the specification
-    // asks for. That is a known gap, tracked in the project issue tracker.
+    // property: `sink_4113` is 0x1011 and `sink_4352` is 0x1100. The PMT
+    // and PCR PIDs come from the `prog-map` structure instead: without it
+    // the PMT lands on 0x20 and the PCR on the first video PID, which is
+    // the gap issue #13 tracked. With it, the PMT is 0x0100 and the PCR
+    // gets its own PID, 0x1000, as the specification asks.
+    if mux.find_property("prog-map").is_some() {
+        mux.set_property("prog-map", wfd_prog_map());
+    }
 
     for element in [
         &capture,
@@ -453,6 +491,50 @@ mod tests {
         let bytes = 7 * 188 + 12 + 8 + 20;
         assert_eq!(bytes, 1356);
         assert!(bytes < 1500);
+    }
+
+    #[test]
+    fn prog_map_carries_the_wfd_pids() {
+        gst::init().ok();
+        // The field types are part of the contract: the muxer reads the
+        // PMT PID as an unsigned int and the PCR PID as a signed int, and
+        // a mistyped field is silently ignored.
+        let map = wfd_prog_map();
+        assert_eq!(PROGRAM_NUMBER, 1);
+        assert_eq!(map.get::<u32>("PMT_1"), Ok(PID_PMT as u32));
+        assert_eq!(map.get::<i32>("PCR_1"), Ok(PID_PCR));
+        // A key for any other program number must not be present: the
+        // muxer would ignore it, and the test would then pass while the
+        // stream still carried the PCR on the video PID.
+        assert!(map.get::<u32>("PMT_0").is_err());
+        assert!(map.get::<i32>("PCR_0").is_err());
+    }
+
+    #[test]
+    fn build_sets_the_wfd_prog_map_on_the_muxer() {
+        // Building the pipeline needs an encoder, which CI installs
+        // (gstreamer1.0-plugins-ugly and -bad); it does not run the
+        // pipeline, so this stays fast and hardware-free.
+        let profile = Profile {
+            test_pattern: true,
+            audio: false,
+            ..Default::default()
+        };
+        let sink = Sink::File(
+            std::env::temp_dir()
+                .join("aethercast-pcr-pid-test.ts")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let built = build(&profile, &sink).expect("the pipeline builds");
+        let mux = built
+            .pipeline
+            .iterate_elements()
+            .find(|e| e.factory().is_some_and(|f| f.name() == "mpegtsmux"))
+            .expect("the pipeline has an mpegtsmux element");
+        let map = mux.property::<gst::Structure>("prog-map");
+        assert_eq!(map.get::<u32>("PMT_1"), Ok(PID_PMT as u32));
+        assert_eq!(map.get::<i32>("PCR_1"), Ok(PID_PCR));
     }
 
     #[test]

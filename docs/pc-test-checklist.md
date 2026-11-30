@@ -184,8 +184,9 @@ $ sudo NO_AUDIO=1 TEST_PATTERN=1 ./spike/04-media-conformance.sh
 ```
 
 Expected: the full M1–M7 handshake against the reference sink, a transport
-stream `ffprobe` accepts, video PID `0x1011`, RTP payload type 33, 1336-byte
-datagrams, and a largest PCR gap at or below 100 ms.
+stream `ffprobe` accepts, video PID `0x1011`, PMT PID `0x0100`, PCR PID
+`0x1000`, RTP payload type 33, 1336-byte datagrams, and a largest PCR gap at
+or below 100 ms.
 
 ## 9. 720p (known open question)
 
