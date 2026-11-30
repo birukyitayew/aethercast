@@ -4,7 +4,8 @@
 # Validates the two things the Wi-Fi Display specification is strict about,
 # using the real pipeline on this machine:
 #
-#   1. The MPEG-TS PID map: video 0x1011, audio 0x1100.
+#   1. The MPEG-TS PID map: PMT 0x0100, PCR 0x1000, video 0x1011,
+#      audio 0x1100.
 #   2. The RTP transport: payload type 33, at most seven TS packets per
 #      datagram (12 byte RTP header + 7 * 188 byte TS = 1336 bytes of UDP
 #      payload).
@@ -69,6 +70,21 @@ if [ "${NO_AUDIO:-0}" != "1" ]; then
 	check "audio codec" "aac" "$AUDIO_CODEC"
 fi
 
+# The PSI tables themselves: the PMT must be on 0x0100 and the PCR on
+# 0x1000 (issue #13), not on the defaults mpegtsmux picks without a
+# prog-map (PMT 0x20, PCR on the first video PID). spike/ts-probe.py
+# reads the tables byte-for-byte; ffprobe cannot report the PCR PID.
+if command -v python3 >/dev/null 2>&1; then
+	PROBE=$(python3 "$(dirname "$0")/ts-probe.py" "$WORK/stream.ts")
+	PMT_PID=$(printf '%s\n' "$PROBE" | sed -n 's/^pmt_pid=//p')
+	PCR_PID=$(printf '%s\n' "$PROBE" | sed -n 's/^pcr_pid=//p')
+	check "PMT PID is 0x0100" "0x0100" "$PMT_PID"
+	check "PCR PID is 0x1000" "0x1000" "$PCR_PID"
+	printf '        %s\n' "$(printf '%s\n' "$PROBE" | grep '^pcr_packets=' | tr '\n' ' ')"
+else
+	echo "  SKIP  the PMT/PCR PID check needs python3"
+fi
+
 echo
 echo "== 2. PCR cadence (the specification requires 100 ms or less) =="
 MAX_GAP=$(ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$WORK/stream.ts" 2>/dev/null |
@@ -78,6 +94,15 @@ if [ -z "$MAX_GAP" ]; then
 else
 	check "largest PCR gap is at most 100 ms" "yes" "$([ "${MAX_GAP%.*}" -le 100 ] && echo yes || echo no)"
 	echo "        largest gap: ${MAX_GAP} ms"
+fi
+# The same gap measured on the PCR PID itself, from the PCR values in
+# the adaptation fields, rather than from video PTS.
+if command -v python3 >/dev/null 2>&1; then
+	PCR_GAP=$(python3 "$(dirname "$0")/ts-probe.py" "$WORK/stream.ts" | sed -n 's/^pcr_gap_ms=max:\([0-9.]*\).*/\1/p')
+	if [ -n "$PCR_GAP" ]; then
+		check "largest PCR gap on PID 0x1000 is at most 100 ms" "yes" "$([ "${PCR_GAP%.*}" -le 100 ] && echo yes || echo no)"
+		echo "        largest gap on 0x1000: ${PCR_GAP} ms"
+	fi
 fi
 
 echo

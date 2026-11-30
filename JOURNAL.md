@@ -4,6 +4,109 @@ A running record of decisions, experiments, dead ends, and lessons. Newest entri
 
 ---
 
+## 2026-11-30 — The PCR PID is 0x1000 now (#13)
+
+**Context.** `mpegtsmux` exposes no PAT/PMT/PCR PID properties, so the
+PMT landed on 0x20 and the PCR rode on the first video PID (0x1011)
+instead of the 0x1000 the WFD specification asks for. Filed as #13, with
+three options to evaluate: a custom `mpegtsmux` subclass, a
+post-processing element that rewrites the PCR PID, or accepting it.
+
+**What the evaluation found.** The premise of the issue is out of date:
+`mpegtsmux` itself is a thin subclass of `GstBaseTsMux`, and the base
+class *does* let the PMT and PCR PIDs be set — through its `prog-map`
+property, a `GstStructure` read when each sink pad's stream is created
+(`gst_base_ts_mux_create_pad_stream`, GStreamer 1.24.2,
+`subprojects/gst-plugins-bad/gst/mpegtsmux/gstbasetsmux.c`):
+`PMT_<program>` (unsigned int) sets the PMT PID and `PCR_<program>`
+(int) sets the PCR PID, after which `tsmux` emits standalone PCR-only
+packets on that PID (`tsmux_write_stream_packet` in `tsmux/tsmux.c`)
+and writes it into the PMT. Two traps, both verified empirically rather
+than assumed: the program number is **1** for the default program
+(`PMT_0`/`PCR_0` are silently ignored), and the field types matter
+(the PMT PID is read with `gst_structure_get_uint`, the PCR PID with
+`G_TYPE_INT` — a mistyped field is silently ignored). `gst-inspect-1.0
+mpegtsmux` on 1.24.2 confirms there is still no dedicated PID property.
+
+That settles the three options without new code at the GStreamer layer:
+
+- (a) A custom `mpegtsmux` subclass is unnecessary: the stock element
+  already does it through `prog-map`. A subclass would mean a C plugin
+  (there are no Rust bindings for the `GstMpegTsMux` base class), a
+  build-system addition, and a fork to track across GStreamer versions,
+  for behaviour the stock muxer already provides.
+- (b) A post-processing element is feasible in principle — rewrite the
+  PMT's PCR PID, strip the PCR from the video packets, and synthesise
+  PCR-only packets with their own continuity counters — but it would
+  re-implement what `tsmux` already does, and every packet it touched
+  would be a new chance to corrupt the stream. Rejected as strictly
+  worse than (a)-via-`prog-map`.
+- (c) Accepting it is no longer needed. The compatibility matrix has no
+  sink that could answer whether sinks care (the one recorded sink is
+  unusable as a sink, and no physical sink has been tested), so the
+  accept leg was untestable; fixing it removes the question.
+
+**What changed.**
+
+- `media.rs`: `wfd_prog_map()` builds
+  `application/x-gst-tsmux-program-map` with `PMT_1 = 0x0100` and
+  `PCR_1 = 0x1000`, and `build()` sets it on the muxer. The old comment
+  claiming the gap is a known limitation is replaced by the mechanism
+  and its traps.
+- `spike/ts-probe.py` (new, stdlib-only): reads a TS file's PAT/PMT,
+  the declared PCR PID, which PIDs carry PCR, and the PCR gaps on the
+  declared PCR PID — the byte-level check `ffprobe` cannot do.
+- `spike/04-media-conformance.sh`: section 1 now checks the PMT PID
+  (0x0100) and the PCR PID (0x1000); section 2 also checks the largest
+  PCR gap measured on PID 0x1000 itself.
+- `docs/pc-test-checklist.md` item 8 now expects PMT 0x0100 and PCR
+  0x1000.
+
+**Verification on this VM (no Wi-Fi adapter, no sink).**
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`:
+  clean. `cargo test --workspace` under `dbus-run-session` and
+  `xvfb-run -a`: 64 passed (api 2, daemon 60, client 2); the daemon was
+  58 on main. Two new tests, both hardware-free: the prog-map structure
+  carries the WFD PIDs with the exact field types, and `build()` sets
+  them on the muxer.
+- Byte-level, with `gst-launch` first and then the repo binary: PMT
+  0x0100, PCR PID 0x1000, video 0x1011, standalone PCR-only packets on
+  0x1000 (adaptation-field-only, 183 bytes of stuffing, PCR flag only),
+  PCR gaps 33.3–66.7 ms, mean 39.9 ms — inside the 100 ms limit. One
+  6 s x264 run measured a 100.0 ms gap between the 2nd and 3rd PCR at
+  stream start (encoder priming); the two repeat runs measured 66.7 ms.
+  `ffprobe` and GStreamer's own `tsdemux` both decode the fixed stream
+  with no errors.
+- `spike/04-media-conformance.sh` (test pattern, no audio): sections 1
+  and 2 all pass, including the two new checks. Section 3 fails with
+  "no packets captured": this VM forbids UDP sockets outright, so no RTP
+  reaches the capture — the known environmental limit, not this diff.
+  `spike/19-end-to-end.sh` likewise completes M1–M7 against the
+  reference sink and receives 0 RTP packets, for the same reason.
+
+**Two quirks in the fixed stream, recorded honestly because they come
+from upstream `tsmux`, not from this diff.**
+
+- Every standalone PCR packet on 0x1000 carries continuity counter 0 —
+  `tsmux` never increments the program packet-info counter for them —
+  while PAT/PMT/video counters increment normally. `ffprobe` and
+  `tsdemux` accept the stream, but a sink with a strict CC check could
+  treat the PCR packets as duplicates. Worth watching on a real sink.
+- The very first standalone PCR packet is emitted on PID 0x0000, not
+  0x1000: `tsmux_write_stream_packet` writes the header from the
+  program's packet info *before* assigning it the PCR PID, so the first
+  packet uses the zero-initialised PID. It is adaptation-field-only, so
+  it carries no PAT payload, and exactly one such packet appears per
+  stream. Same watch item as above.
+
+**Still open.** A real sink is needed to confirm a sink actually reads
+the PCR from 0x1000 — and that neither quirk above bothers one. The
+hardware check is item 8 of the PC checklist, which now expects the new
+PID map.
+
+---
+
 ## 2026-10-22 — Discovery was deaf: four bugs on the control interface
 
 **Context.** Checklist item 3 (discovery) reported no peers while the TV was in
