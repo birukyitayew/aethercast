@@ -343,7 +343,7 @@ fn cast(cli: &Cli, args: &CastArgs) -> Result<()> {
             println!("{line}");
         }
     };
-    cast::run(&manager, &profile, &options, &mut log)
+    cast::run(&manager, &profile, &options, &mut log, None)
 }
 
 /// Decode a WFD information element, under both candidate bit layouts.

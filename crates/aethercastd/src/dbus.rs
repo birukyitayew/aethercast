@@ -68,6 +68,9 @@ impl ManagerInterface {
         let session = self.0.new_session(&device);
         let manager = self.0.clone();
         let session_id = session.id.clone();
+        // The cast thread takes its own clone of the session's cancellation
+        // flag, so `StopCast` can stop it after the record is gone.
+        let token = self.0.cancel_token(&session_id);
 
         // The cast itself is long running, so it goes to a thread and the
         // method returns as soon as the session exists.
@@ -93,7 +96,10 @@ impl ManagerInterface {
             let mut log = |line: &str| {
                 eprintln!("[cast] {line}");
             };
-            match crate::cast::run(&manager, &profile, &options, &mut log) {
+            match crate::cast::run(&manager, &profile, &options, &mut log, token.as_deref()) {
+                // If the session was stopped, the record is already gone
+                // and this update is a no-op; the `stopped` signal was
+                // emitted by `request_stop` itself.
                 Ok(()) => manager.update_session(&session_id_in_thread, "stopped", None),
                 Err(e) => {
                     manager.update_session(&session_id_in_thread, "failed", Some(e.to_string()))
@@ -106,7 +112,7 @@ impl ManagerInterface {
 
     /// Stop a casting session.
     async fn stop_cast(&self, session: String) -> bool {
-        self.0.remove_session(&session)
+        self.0.request_stop(&session)
     }
 }
 
@@ -294,6 +300,95 @@ mod tests {
         let args = received.args().unwrap();
         assert_eq!(args.session, session.id);
         assert_eq!(args.state, "playing");
+    }
+
+    #[tokio::test]
+    async fn stop_cast_stops_the_waiting_cast_and_tells_the_client() {
+        // The test needs a session bus; `dbus-run-session` provides one.
+        let Ok(connection) = zbus::Connection::session().await else {
+            eprintln!("no session bus: skipping");
+            return;
+        };
+        let manager = std::sync::Arc::new(crate::core::Manager::new("wlan0"));
+        manager.set_bus(connection.clone());
+        connection
+            .object_server()
+            .at(OBJECT_PATH, ManagerInterface(manager))
+            .await
+            .unwrap();
+        let name = unique_name("stopcast");
+        connection.request_name(name.as_str()).await.unwrap();
+
+        let proxy = ManagerApiProxy::builder(&connection)
+            .destination(name.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let mut signals = proxy.receive_session_state_changed().await.unwrap();
+
+        // Start a cast. There is no sink, so the thread waits for one on
+        // the RTSP port — the phase `StopCast` could never interrupt
+        // before, because `accept()` blocked forever.
+        let session = proxy
+            .start_cast("aa:bb:cc:dd:ee:ff".to_string(), String::new())
+            .await
+            .unwrap();
+        assert!(!session.is_empty());
+
+        // Wait until the cast is really waiting: the RTSP port is held.
+        // `StartCast` uses the default port, 7236.
+        let port_busy = async {
+            for _ in 0..50 {
+                if std::net::TcpListener::bind(("0.0.0.0", 7236)).is_err() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            false
+        }
+        .await;
+        assert!(port_busy, "the cast never started listening");
+
+        assert!(proxy.stop_cast(session.clone()).await.unwrap());
+
+        // The client must hear `stopped` for this session. The thread
+        // also reports "connecting" when it starts, so any earlier signal
+        // is skipped.
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use futures_util::StreamExt;
+            loop {
+                let received = signals.next().await.expect("the signal stream ended");
+                let args = received.args().unwrap();
+                if args.session == session && args.state == "stopped" {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "no SessionStateChanged(stopped) arrived");
+
+        // The record is gone: a second cast cannot mistake it for live.
+        assert_eq!(proxy.list_sessions().await.unwrap(), "[]");
+        // A second stop has nothing to stop.
+        assert!(!proxy.stop_cast(session.clone()).await.unwrap());
+
+        // The cast thread must have exited promptly — not at its 60 s
+        // wait — which is observable because it held the RTSP port.
+        let port_free = async {
+            for _ in 0..50 {
+                if std::net::TcpListener::bind(("0.0.0.0", 7236)).is_ok() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            false
+        }
+        .await;
+        assert!(
+            port_free,
+            "the cast thread still holds port 7236 after StopCast"
+        );
     }
 
     #[tokio::test]
